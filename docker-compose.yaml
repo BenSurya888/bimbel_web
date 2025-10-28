@@ -1,0 +1,15 @@
+version: '3.8'
+
+services:
+  web:
+    build: .
+    image: bimba_aiueo:latest
+    ports:
+      - "8000:8000"
+    command: sh -c "./entrypoint.sh"
+    environment:
+      - TZ=Asia/Jakarta
+      - GOOGLE_SERVICE_ACCOUNT_FILE=core/credentials/service_account.json
+      - GOOGLE_SHEETS_SPREADSHEET_ID=15lPMrXPbP1sHhk_jl31nRNkZ_mIuTnPYsLYqMjVBe0A
+    restart: unless-stopped
+  

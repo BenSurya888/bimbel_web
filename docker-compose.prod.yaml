@@ -1,0 +1,33 @@
+version: '3.8'
+
+services:
+  web:
+    build: .
+    image: bimba_aiueo:latest
+    ports:
+      - "8000:8000"
+    command: sh -c "./entrypoint.sh"
+    volumes:
+      - /etc/bimba_aiueo/credentials:/app/core/credentials:ro
+      - /home/ubuntu/db.sqlite3:/app/db.sqlite3:rw
+    environment:
+      - TZ=Asia/Jakarta
+      - GOOGLE_SERVICE_ACCOUNT_FILE=core/credentials/service_account.json
+      - GOOGLE_SHEETS_DEFAULT_SHEET_NAME=Sheet1
+      - GOOGLE_SHEETS_SPREADSHEET_ID=${GOOGLE_SHEETS_SPREADSHEET_ID}
+      - DJANGO_SETTINGS_MODULE=${DJANGO_SETTINGS_MODULE}
+      - DEBUG=False
+    restart: unless-stopped
+  
+  nginx-proxy-manager:
+    image: jc21/nginx-proxy-manager:latest
+    restart: unless-stopped
+    ports:
+      - "80:80"    # HTTP
+      - "81:81"    # Admin UI
+      - "443:443"  # HTTPS
+    volumes:
+      - ./data:/data
+      - ./letsencrypt:/etc/letsencrypt
+    
+

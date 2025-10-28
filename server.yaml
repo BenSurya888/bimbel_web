@@ -1,0 +1,229 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: EC2 instance with t3.small, security group, elastic IP, and Route53 record
+
+Parameters:
+  KeyName:
+    Type: String
+    Default: aws-red
+    Description: Name of an existing EC2 KeyPair to enable SSH access
+
+  InstanceType:
+    Type: String
+    Default: t3.small
+    Description: EC2 instance type
+
+  AMIId:
+    Type: String
+    Default: ami-072424ef7695cf5cc
+    Description: AMI ID for the EC2 instance
+
+  HostedZoneId:
+    Type: String
+    Default: Z041824514XTZ2LF9LNLE
+    Description: Route53 Hosted Zone ID
+
+  DomainName:
+    Type: String
+    Default: bimba-aiueo.soberdev.net
+    Description: Domain name for Route53 A record
+  S3BucketName:
+    Type: String
+    Default: soberdev-net
+    Description: Name of the S3 bucket the EC2 instance should be able to access
+  GitSecretName:
+    Type: String
+    Default: git-ssh-key
+    Description: Secrets Manager secret id that stores the SSH private key (SecretString)
+  GitRepoSsh:
+    Type: String
+    Default: git@github.com:subalidev/bimba_aiueo.git
+    Description: SSH URL of the git repo to clone
+  GitCloneDir:
+    Type: String
+    Default: /home/ubuntu
+    Description: Directory to clone the repository into
+  GitUser:
+    Type: String
+    Default: ubuntu
+    Description: System user to own the git files and run git clone
+
+Resources:
+  # Security Group
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for EC2 instance
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP access
+        - IpProtocol: tcp
+          FromPort: 81
+          ToPort: 81
+          CidrIp: 0.0.0.0/0
+          Description: HTTP alternative port
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS access
+
+  # EC2 Instance
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AMIId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      SecurityGroupIds:
+        - !Ref EC2SecurityGroup
+      IamInstanceProfile: !Ref EC2S3InstanceProfile
+      UserData: !Base64
+        Fn::Sub: |
+          #!/bin/bash
+          set -euo pipefail
+
+          # environment exports
+          echo "export GOOGLE_SHEETS_SPREADSHEET_ID=1olrO4nOcOMK8i_RSqOdrRjsHL_a2JKqw3fss4J2TCYA" >> /etc/environment
+          echo "export DJANGO_SETTINGS_MODULE=core.settings.prod" >> /etc/environment
+          source /etc/environment
+
+
+          # ensure git and ssh client exist (Ubuntu apt-get)
+          if ! command -v git >/dev/null 2>&1; then
+            apt-get update -y
+            DEBIAN_FRONTEND=noninteractive apt-get install -y git openssh-client ca-certificates
+          fi
+
+          # wait for instance role credentials
+          for i in $(seq 1 12); do
+            if aws sts get-caller-identity --region ${AWS::Region} >/dev/null 2>&1; then
+              break
+            fi
+            sleep 3
+          done
+
+          # fetch private SSH key from Secrets Manager
+          # write key and set permissions
+          mkdir -p ${GitCloneDir}/.ssh
+          echo "$(aws secretsmanager get-secret-value --secret-id "${GitSecretName}" --region ${AWS::Region} --query SecretString --output text)" > ${GitCloneDir}/.ssh/id_rsa
+          chmod 600 ${GitCloneDir}/.ssh/id_rsa
+          chown ${GitUser}:${GitUser} ${GitCloneDir}/.ssh/id_rsa
+
+          # add known_hosts entry for github.com to avoid interactive prompt
+          ssh-keyscan -t rsa github.com >> ${GitCloneDir}/.ssh/known_hosts
+          chown ${GitUser}:${GitUser} ${GitCloneDir}/.ssh/known_hosts
+          chmod 644 ${GitCloneDir}/.ssh/known_hosts
+
+          # clone the repository as the git user if not already present
+          if [ ! -d "${GitCloneDir}" ]; then
+            sudo -u ${GitUser} -H git clone ${GitRepoSsh} ${GitCloneDir}
+          fi
+          aws s3 cp s3://${S3BucketName}/service_account.json /etc/bimba_aiueo/credentials/service_account.json
+          aws s3 cp s3://${S3BucketName}/db.sqlite3 ${GitCloneDir}/db.sqlite3
+
+      Tags:
+        - Key: Name
+          Value: bimbel-aiueo-server
+        - Key: Environment
+          Value: production
+
+  # Elastic IP
+  ElasticIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      InstanceId: !Ref EC2Instance
+      Tags:
+        - Key: Name
+          Value: bimbel-aiueo-eip
+  # Route53 A Record
+  Route53Record:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref HostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      TTL: 300
+      ResourceRecords:
+        - !GetAtt ElasticIP.PublicIp
+
+  # IAM Role for EC2 to access S3
+  EC2S3InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ec2.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Path: /
+      Policies:
+        - PolicyName: S3AccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource:
+                  - !Sub arn:aws:s3:::${S3BucketName}
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource:
+                  - !Sub arn:aws:s3:::${S3BucketName}/*
+        - PolicyName: SecretsManagerAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource:
+                  - !Sub arn:aws:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${GitSecretName}*
+
+  EC2S3InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Path: /
+      Roles:
+        - !Ref EC2S3InstanceRole
+
+Outputs:
+  InstanceId:
+    Description: EC2 Instance ID
+    Value: !Ref EC2Instance
+    Export:
+      Name: !Sub ${AWS::StackName}-InstanceId
+
+  ElasticIP:
+    Description: Elastic IP Address
+    Value: !Ref ElasticIP
+    Export:
+      Name: !Sub ${AWS::StackName}-ElasticIP
+
+  PublicDNS:
+    Description: Public DNS of the EC2 instance
+    Value: !GetAtt EC2Instance.PublicDnsName
+    Export:
+      Name: !Sub ${AWS::StackName}-PublicDNS
+
+  DomainName:
+    Description: Domain name pointing to the instance
+    Value: !Ref DomainName
+    Export:
+      Name: !Sub ${AWS::StackName}-DomainName
